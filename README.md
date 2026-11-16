@@ -11,6 +11,8 @@
 - **Plot visibility curves** for selected objects during dark-sky intervals
 - **Support multiple object types**: NEOCP (NEOs) and PCCP (possible comets)
 - **Observatory-centric**: Specify any MPC-registered observatory code (e.g., Y28 for OASI/Brazil)
+- **Y28 coordinates**: OASI, Nova Itacuruba (approx. 8.7887° S, 38.6874° W),
+  derived from the MPC observatory registry; longitude is east-positive in CIPO.
 
 ## Installation
 
@@ -47,10 +49,15 @@ functions and methods, including internal helpers.
 
 ### Notebooks
 
-The runnable notebooks in `notebooks/` are documented in English:
+Most runnable notebooks in `notebooks/` are documented in English. The
+Portuguese-language version of the object-selection workflow is also available:
 
 - `ranked_observable_objects.ipynb`: fetches and ranks candidates by visibility,
   magnitude, altitude, and duration.
+- `observable_objects.ipynb`: selects objects manually or by an MPC V-magnitude
+  limit, then plots all selected objects in unique groups of up to three.
+- `objetos_observaveis_pt.ipynb`: versão em português do fluxo de seleção,
+  consulta de efemérides e geração de gráficos.
 - `observation_application.ipynb`: demonstrates the basic current-date workflow.
 - `final_observatory_workflow.ipynb`: shows MPC acquisition, parsing, visibility
   filtering, and observing-window calculations.
@@ -94,9 +101,60 @@ ranked = get_prioritized_observable_objects(
 print(ranked)
 ```
 
-`process_mpc_data` analyzes today's UTC date by default. Rows from other dates
-are not substituted if the MPC has no ephemeris for that day. Pass
-`reference_date` only when you need to analyze another date:
+For a flexible observing list, `select_and_plot_objects` supports selecting
+objects by an inclusive V-magnitude limit or by one or more temporary
+designations. It fetches and parses MPC ephemerides once, then creates charts
+with at most three distinct objects each. The notebook
+`notebooks/observable_objects.ipynb` demonstrates both modes; magnitude
+selection does not itself guarantee visibility.
+
+For staged selection and presentation, use `select_candidate_objects` on the
+ranked candidate table, then fetch the chosen ephemerides together with
+`get_selected_object_ephemerides`, and pass them to `plot_selected_objects`.
+Manual selection and numeric column conditions (for example `V <= 18` or
+`Max_Alt >= 40`) are supported:
+
+```python
+from cipo import (
+    get_prioritized_observable_objects,
+    get_selected_object_ephemerides,
+    plot_selected_objects,
+    select_candidate_objects,
+)
+
+ranked = get_prioritized_observable_objects(
+    obs_code="Y28",
+    obj_type="NEOCP",
+    magnitude_max=20,
+    altitude_min=10,
+    duration_min=30,
+)
+selected = select_candidate_objects(
+    ranked,
+    selection_mode="parameter",
+    parameter="V",
+    operator="<=",
+    threshold=18,
+)
+ephemerides = get_selected_object_ephemerides(
+    selected["Temp Desig"].tolist(),
+    obs_code="Y28",
+    obj_type="NEOCP",
+)
+figures = plot_selected_objects(ephemerides, obs_code="Y28", altitude_min=10)
+
+manual_selection = select_candidate_objects(
+    ranked,
+    selection_mode="manual",
+    object_names=ranked["Temp Desig"].head(2).tolist(),
+)
+```
+
+`process_mpc_data` analyzes today's UTC date by default. The selected date must
+have MPC rows; rows from the following UTC date are used only to complete
+visibility windows crossing midnight. No other date is substituted if the MPC
+has no ephemeris for the selected day. Pass `reference_date` to analyze another
+date:
 
 ```python
 from cipo import process_mpc_data
@@ -126,9 +184,10 @@ df = process_mpc_data(
 from cipo import calculate_observation_windows
 
 # Find New Moon observation windows (7 days before/after) for the next year
+# OASI/Y28: WGS84 geodetic coordinates; west longitude is negative.
 windows = calculate_observation_windows(
-    latitude=-22.5,    # Observatory latitude (degrees)
-    longitude=-43.5,   # Observatory longitude (degrees)
+    latitude=-8.7887,   # OASI/Y28 geodetic latitude (degrees)
+    longitude=-38.6874, # East-positive; MPC lists 321.3126° W
     start_year=2026,
     num_years=1
 )
@@ -158,6 +217,7 @@ OBJ_TYPE = 'NEOCP'              # 'NEOCP' or 'PCCP'
 ALTITUDE_MIN = 10               # Minimum altitude (degrees)
 DURATION_MIN = 30               # Minimum duration (minutes)
 SUN_ALT_LIMIT = -18             # Sun altitude for astronomical night
+MAGNITUDE_MAX = 20.0            # Inclusive MPC V-magnitude selection limit
 
 # Program Configuration
 USE_CACHE = True                # Cache ephemeris locally
@@ -187,6 +247,13 @@ Central configuration for observatory, observation criteria, and plotting parame
 
 ### `filter.py`
 - `filter_visible_objects()`: Filter objects by altitude and duration criteria during astronomical night
+  - Interpolates altitude and twilight crossings between MPC rows no more than
+    two hours apart. `Visible_Minutes` is the summed duration of qualifying
+    windows; `Window_Start_UTC` and `Window_End_UTC` describe the qualifying
+    window with the highest altitude. These values are estimates limited by
+    the cadence and precision of the MPC ephemeris table. When a reference UTC
+    date is selected, windows must start on that date, but following-day MPC
+    rows are included so a window crossing midnight is not truncated.
 
 ### `main.py`
 High-level workflows:
@@ -201,7 +268,11 @@ High-level workflows:
 
 ### `graphics.py`
 Advanced plotting utilities (optional module for extended visualization):
-- `plot_visibility_from_mpc()`: Generate detailed altitude curves with Sun/Moon overlays
+- `plot_visibility_from_mpc()` and `plot_object_altitude()`: Generate altitude
+  curves with Sun/Moon overlays. When MPC `Sun Alt` samples are present, the
+  shaded astronomical-night interval uses those same samples and interpolated
+  crossings as the visibility filter; Astropy is used for twilight only when
+  MPC Sun-altitude data is unavailable.
 - Coordinate conversion utilities (RA/Dec ↔ degrees)
 - Manual astronomical altitude calculations
 
@@ -216,7 +287,7 @@ Advanced plotting utilities (optional module for extended visualization):
    - Handles formatting variations
    
 3. **Filter by visibility**: `filter_visible_objects(ephem_dict, altitude_min=10, time_min_minutes=30)`
-   - Identifies continuous visibility windows
+   - Interpolates continuous visibility windows from MPC altitude and Sun-altitude samples
    - Removes rows during daylight or below altitude limit
    
 4. **Display & analyze**: `analyze_ephemeris_objects(..., plot=True)`
@@ -228,7 +299,8 @@ Advanced plotting utilities (optional module for extended visualization):
 - **Time scale**: UTC throughout (MPC standard)
 - **Coordinate frame**: J2000 equatorial (RA/Dec in ephemeris tables)
 - **Astronomical night**: Sun below -18° altitude
-- **Geodetic coordinates**: WGS84 (MPC observatory database)
+- **Geodetic coordinates**: OASI/Y28 is approximately 8.7887° S, 38.6874° W,
+  derived from the official MPC parallax factors and converted to WGS84 latitude.
 - **Horizontal coordinates**: Altitude (0° = horizon, 90° = zenith) and azimuth computed in local frame
 - **Refraction**: Not applied in altitude calculations (use Astropy for refined results)
 
@@ -269,7 +341,7 @@ To refresh, delete the cache file or set `USE_CACHE=False` in config.
 from cipo import analyze_ephemeris_objects, calculate_observation_windows
 
 # Get lunar observation windows for 2026
-windows = calculate_observation_windows(-22.5, -43.5, 2026, 1)
+windows = calculate_observation_windows(-8.7887, -38.6874, 2026, 1)
 print(f"Dark windows: {len(windows)}")
 
 # Analyze visible objects during the first dark window

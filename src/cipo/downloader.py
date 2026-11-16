@@ -212,10 +212,9 @@ def _validate_observatory_ephemeris(text, obs_code):
 def fetch_mpc_data(obj_type, obs_code, use_cache=USE_CACHE):
     """Fetch full ephemeris text for all objects at a specified observatory.
 
-    Uses Selenium to navigate the MPC page, select every object checkbox from
-    that specific confirmation page, enter the observatory code, and submit the
-    form. This avoids the shared CGI endpoint defaulting to NEOCP for an 'All
-    objects' submission. Results are cached locally to
+    Uses Selenium to navigate the MPC page, select "All objects" with the
+    page-specific W=a option, enter the observatory code, and submit the form.
+    Results are cached locally to
     reduce network traffic. Cached data is retrieved by object type and
     observatory code.
 
@@ -242,7 +241,7 @@ def fetch_mpc_data(obj_type, obs_code, use_cache=USE_CACHE):
     # Create cache directory if it doesn't exist
     if use_cache:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        cache_file = os.path.join(CACHE_DIR, f"ephem_v2_{obj_type}_{obs_code}.pkl")
+        cache_file = os.path.join(CACHE_DIR, f"ephem_v3_{obj_type}_{obs_code}.pkl")
         if os.path.exists(cache_file):
             with open(cache_file, 'rb') as f:
                 cached_text = pickle.load(f)
@@ -267,26 +266,12 @@ def fetch_mpc_data(obj_type, obs_code, use_cache=USE_CACHE):
             radio = WebDriverWait(driver, SELENIUM_PAGE_LOAD_WAIT).until(
                 EC.presence_of_element_located((
                     By.XPATH,
-                    f"{ephemeris_form}//input[@type='radio' and @name='W' and @value='j']",
+                    f"{ephemeris_form}//input[@type='radio' and @name='W' and @value='a']",
                 ))
             )
             driver.execute_script("arguments[0].scrollIntoView(true);", radio)
             time.sleep(0.5)
             driver.execute_script("arguments[0].click();", radio)
-
-            # Selecting the objects explicitly is required because 'All objects'
-            # is not page-specific at the shared confirmation CGI endpoint.
-            object_checkboxes = driver.find_elements(
-                By.XPATH,
-                f"{ephemeris_form}//input[@type='checkbox' and @name='obj']",
-            )
-            try:
-                object_checkboxes = list(object_checkboxes)
-            except TypeError:
-                object_checkboxes = []
-            for checkbox in object_checkboxes:
-                if not checkbox.is_selected():
-                    driver.execute_script("arguments[0].click();", checkbox)
 
             obs_input = WebDriverWait(driver, SELENIUM_PAGE_LOAD_WAIT).until(
                 EC.presence_of_element_located((

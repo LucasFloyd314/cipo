@@ -10,7 +10,8 @@ This module centralizes all user-adjustable settings:
 Edit these parameters to customize CIPO's behavior without modifying core code.
 
 Notes:
-    - Longitude is geocentric (MPC convention), with West > 180° (or use negative)
+    - OASI coordinates approximate the Y28 MPC location in WGS84 geodetic form.
+    - Longitudes in Astropy use east-positive convention (west is negative).
     - Altitude is topocentric (observer's horizon)
     - Times are all in UTC
     - Solar twilight (-18°) defines astronomical night
@@ -22,9 +23,12 @@ Notes:
 
 OBS_CODE = 'Y28'                # Observatory IAU Code (e.g., Y28 = OASI, Brasil)
 OBJ_TYPE = 'NEOCP'              # Default object type: 'NEOCP' or 'PCCP'
+OASI_LATITUDE_DEG = -8.7887     # Y28 WGS84 geodetic latitude, derived from MPC parallax factors
+OASI_LONGITUDE_DEG = -38.6874   # Y28 east-positive; MPC lists 321.3126° W
 ALTITUDE_MIN = 10               # Minimum altitude for observation (degrees)
 DURATION_MIN = 30               # Minimum continuous duration above ALTITUDE_MIN (minutes)
 SUN_ALT_LIMIT = -18             # Sun altitude limit for astronomical night (degrees)
+MAGNITUDE_MAX = 20.0            # Inclusive upper limit for MPC V magnitude selection
 
 # ============================================================================
 # Program Configuration: Network and Caching
@@ -45,6 +49,7 @@ DEFAULT_OBS_CODE = OBS_CODE
 DEFAULT_OBJ_TYPE = OBJ_TYPE
 DEFAULT_ALT_MIN = ALTITUDE_MIN
 DEFAULT_DUR_MIN = DURATION_MIN
+DEFAULT_MAGNITUDE_MAX = MAGNITUDE_MAX
 
 # ============================================================================
 # Graphical Parameters: Plotting and Visualization

@@ -42,4 +42,8 @@ function or method name.
 | `plot_object_altitude` | `graphics.py` | Plots one object's MPC altitude curve, Moon altitude, Sun altitude, night interval, sunrise, and sunset for OASI. |
 | `plot_visibility_from_mpc` | `graphics.py` | Plots unconfirmed-object altitude curves with optional Sun and Moon overlays. |
 | `process_mpc_data` | `main.py` | Runs visibility analysis for a UTC date and can optionally prompt for object details. |
+| `select_and_plot_objects` | `main.py` | Selects objects by V magnitude or designation, returns their MPC ephemerides, and plots each exactly once in groups of up to three. |
+| `select_candidate_objects` | `main.py` | Selects rows from a visibility-filtered candidate table by exact designation or numeric column condition. |
+| `get_selected_object_ephemerides` | `main.py` | Fetches one MPC response and returns ephemerides for all requested designations. |
+| `plot_selected_objects` | `main.py` | Plots selected ephemerides exactly once in charts with at most three objects each. |
 | `quit` (`MPCDriver`) | `downloader.py` | Closes the managed ChromeDriver session. |

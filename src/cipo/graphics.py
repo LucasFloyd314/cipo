@@ -1,8 +1,8 @@
 """Advanced visualization and plotting utilities for CIPO ephemeris data.
 
 This module provides tools for generating detailed altitude curves and visibility
-plots with Sun/Moon overlays. All astronomical calculations use Astropy for
-consistency and accuracy.
+plots with Sun/Moon overlays. Topocentric coordinate calculations use Astropy;
+MPC Sun-altitude samples are used for night bounds when available.
 
 Note:
     This module extends the main analysis pipeline with advanced plotting.
@@ -24,9 +24,12 @@ from .config import (
     DEFAULT_DUR_MIN,
     DEFAULT_OBJ_TYPE,
     DEFAULT_OBS_CODE,
+    OASI_LATITUDE_DEG,
+    OASI_LONGITUDE_DEG,
     SUN_ALT_LIMIT,
 )
 from .downloader import fetch_mpc_data
+from .filter import _normalize_visibility_dataframe, _visibility_fraction_interval
 from .parser import parse_mpc_data
 
 # ============================================================================
@@ -93,12 +96,15 @@ def plot_visibility_from_mpc(
     step_minutes=10,
     plot_all=False,
     ephem_dict=None,
+    night_ephem_dict=None,
 ):
     """Generate an altitude plot for unconfirmed objects with Sun/Moon overlays.
 
     Uses the supplied parsed ephemerides when available; otherwise fetches and
     parses MPC data. Generates a visibility plot with optional Sun and Moon
-    altitude curves. All calculations use Astropy.
+    altitude curves. Object altitude and Moon altitude use Astropy. When
+    available, astronomical-night bounds use MPC ``Sun Alt`` samples so the
+    plot uses the same twilight data as the visibility filter.
 
     Args:
         obs_code: Three-character MPC observatory code (default from config).
@@ -114,6 +120,8 @@ def plot_visibility_from_mpc(
         plot_all: If True, plot all objects; if False, apply altitude/duration filter.
         ephem_dict: Optional parsed MPC ephemerides. When supplied, avoids a
             second network request and plots these already selected data.
+        night_ephem_dict: Optional full MPC ephemerides used to determine
+            twilight bounds when ``ephem_dict`` is restricted to one date.
 
     Returns:
         tuple: (df_summary, time_points) where:
@@ -130,7 +138,7 @@ def plot_visibility_from_mpc(
     Notes:
         - All times are UTC
         - Altitude is topocentric (observer's horizon)
-        - Sun/Moon altitudes use Astropy's built-in ephemerides
+        - Moon altitude uses Astropy; night bounds use MPC Sun Alt when present
     """
     if ephem_dict is None:
         print(f"Fetching {obj_type} data for observatory {obs_code}...")
@@ -184,7 +192,8 @@ def plot_visibility_from_mpc(
     # Create plot
     _plot_altitudes(
         filtered_objects, time_points, obs_code, obj_type, alt_min, dur_min,
-        plot_all, plot_legend, show_object_names, plot_sun_moon,
+        plot_all, plot_legend, show_object_names, plot_sun_moon, ephem_dict,
+        night_ephem_dict or ephem_dict,
     )
 
     return df_summary, time_points
@@ -205,18 +214,20 @@ def _calculate_altitudes_astropy(ephem_dict, obs_code, time_points):
     Returns:
         dict: Maps object name to array of altitudes (degrees).
     """
-    # Get observatory location (hardcoded for now; can be extended to database lookup)
     locations = {
-        'Y28': {'lat': -22.5, 'lon': -43.5, 'name': 'OASI (Brazil)'},
-        # Add more observatories as needed
+        'Y28': {
+            'lat': OASI_LATITUDE_DEG,
+            'lon': OASI_LONGITUDE_DEG,
+            'name': 'OASI (Brazil)',
+        },
     }
 
     if obs_code not in locations:
-        print(f"Warning: Observatory {obs_code} not in location database. Using default coordinates.")
-        lat_deg, lon_deg = -22.5, -43.5
-    else:
-        lat_deg = locations[obs_code]['lat']
-        lon_deg = locations[obs_code]['lon']
+        raise ValueError(
+            f"Observatory {obs_code!r} has no configured coordinates for altitude plots."
+        )
+    lat_deg = locations[obs_code]['lat']
+    lon_deg = locations[obs_code]['lon']
 
     print(f"Observatory: {obs_code} (Lat={lat_deg:.4f}°, Lon={lon_deg:.4f}°)")
 
@@ -377,7 +388,75 @@ def _generate_summary(filtered_objects, time_points):
     return pd.DataFrame(rows) if rows else pd.DataFrame()
 
 
-def _compute_night_bounds(time_points, obs_code, sun_alt_limit):
+def _compute_mpc_night_bounds(time_points, ephemeris_data, sun_alt_limit):
+    """Interpolate astronomical-night bounds from MPC Sun Alt samples."""
+    dataframes = (
+        [ephemeris_data]
+        if isinstance(ephemeris_data, pd.DataFrame)
+        else list(ephemeris_data.values())
+    )
+    plot_start = pd.Timestamp(time_points[0])
+    plot_end = pd.Timestamp(time_points[-1])
+    if plot_start.tzinfo is not None:
+        plot_start = plot_start.tz_convert('UTC').tz_localize(None)
+        plot_end = plot_end.tz_convert('UTC').tz_localize(None)
+    dark_segments = []
+
+    for dataframe in dataframes:
+        if dataframe is None or 'Sun Alt' not in dataframe.columns:
+            continue
+        normalized = _normalize_visibility_dataframe(dataframe)
+        normalized = (
+            normalized[['Datetime_UTC', 'Sun Alt']]
+            .dropna()
+            .sort_values('Datetime_UTC')
+            .drop_duplicates('Datetime_UTC', keep='last')
+            .reset_index(drop=True)
+        )
+
+        for index in range(len(normalized) - 1):
+            first = normalized.iloc[index]
+            second = normalized.iloc[index + 1]
+            elapsed = (second['Datetime_UTC'] - first['Datetime_UTC']).total_seconds()
+            if elapsed <= 0 or elapsed > pd.Timedelta(hours=2).total_seconds():
+                continue
+
+            interval = _visibility_fraction_interval(
+                first['Sun Alt'],
+                second['Sun Alt'],
+                sun_alt_limit,
+                above=False,
+            )
+            if interval is None:
+                continue
+
+            start = first['Datetime_UTC'] + pd.to_timedelta(
+                elapsed * interval[0], unit='s'
+            )
+            end = first['Datetime_UTC'] + pd.to_timedelta(
+                elapsed * interval[1], unit='s'
+            )
+            start = max(start, plot_start)
+            end = min(end, plot_end)
+            if start < end:
+                dark_segments.append((start, end))
+
+    if not dark_segments:
+        return None, None
+
+    dark_segments.sort()
+    return (
+        dark_segments[0][0].round('us').to_pydatetime().replace(tzinfo=timezone.utc),
+        dark_segments[-1][1].round('us').to_pydatetime().replace(tzinfo=timezone.utc),
+    )
+
+
+def _compute_night_bounds(
+    time_points,
+    obs_code,
+    sun_alt_limit,
+    ephemeris_data=None,
+):
     """Return the interval in UTC when astronomical night is active.
 
     The start of night is the first time when the Sun crosses the configured
@@ -387,9 +466,30 @@ def _compute_night_bounds(time_points, obs_code, sun_alt_limit):
     if not time_points:
         return None, None
 
+    if ephemeris_data is not None:
+        has_mpc_sun_alt = (
+            isinstance(ephemeris_data, pd.DataFrame)
+            and 'Sun Alt' in ephemeris_data.columns
+        ) or (
+            isinstance(ephemeris_data, dict)
+            and any(
+                dataframe is not None and 'Sun Alt' in dataframe.columns
+                for dataframe in ephemeris_data.values()
+            )
+        )
+        if has_mpc_sun_alt:
+            return _compute_mpc_night_bounds(
+                time_points, ephemeris_data, sun_alt_limit
+            )
+
+    if obs_code != 'Y28':
+        raise ValueError(
+            f"Observatory {obs_code!r} has no configured coordinates for "
+            "astronomical-night calculations."
+        )
     location = EarthLocation(
-        lat=-22.5 * u.deg,
-        lon=-43.5 * u.deg,
+        lat=OASI_LATITUDE_DEG * u.deg,
+        lon=OASI_LONGITUDE_DEG * u.deg,
         height=0 * u.m,
     )
     time_utc = Time(time_points)
@@ -402,9 +502,17 @@ def _compute_night_bounds(time_points, obs_code, sun_alt_limit):
         prev_alt = float(sun_alt[i - 1])
         curr_alt = float(sun_alt[i])
         if prev_alt >= sun_alt_limit > curr_alt:
-            crossings.append((time_points[i], 'start'))
+            fraction = (sun_alt_limit - prev_alt) / (curr_alt - prev_alt)
+            crossing_time = time_points[i - 1] + (
+                time_points[i] - time_points[i - 1]
+            ) * fraction
+            crossings.append((crossing_time, 'start'))
         elif prev_alt <= sun_alt_limit < curr_alt:
-            crossings.append((time_points[i], 'end'))
+            fraction = (sun_alt_limit - prev_alt) / (curr_alt - prev_alt)
+            crossing_time = time_points[i - 1] + (
+                time_points[i] - time_points[i - 1]
+            ) * fraction
+            crossings.append((crossing_time, 'end'))
 
     if not crossings:
         return None, None
@@ -426,7 +534,8 @@ def _compute_night_bounds(time_points, obs_code, sun_alt_limit):
 
 
 def _plot_altitudes(filtered_objects, time_points, obs_code, obj_type, alt_min, dur_min,
-                   plot_all, plot_legend, show_object_names, plot_sun_moon):
+                   plot_all, plot_legend, show_object_names, plot_sun_moon,
+                   ephem_dict, night_ephem_dict):
     """Create and display altitude plot.
 
     Args:
@@ -439,6 +548,8 @@ def _plot_altitudes(filtered_objects, time_points, obs_code, obj_type, alt_min, 
         plot_all: Whether all objects or filtered subset.
         plot_legend: Whether to show legend.
         plot_sun_moon: Whether to overlay Sun/Moon.
+        ephem_dict: MPC rows used for plotted objects.
+        night_ephem_dict: MPC rows used for twilight boundaries.
     """
     fig, ax = plt.subplots(figsize=(15, 8), facecolor='white')
     fig.patch.set_facecolor('white')
@@ -468,9 +579,21 @@ def _plot_altitudes(filtered_objects, time_points, obs_code, obj_type, alt_min, 
     if plot_sun_moon:
         _overlay_sun_moon(ax, time_points, obs_code)
 
-    night_start, night_end = _compute_night_bounds(time_points, obs_code, SUN_ALT_LIMIT)
+    night_start, night_end = _compute_night_bounds(
+        time_points,
+        obs_code,
+        SUN_ALT_LIMIT,
+        ephemeris_data=night_ephem_dict,
+    )
     if night_start is not None and night_end is not None:
-        ax.axvspan(night_start, night_end, facecolor='#1f2d3d', alpha=0.12, zorder=1)
+        night_label = (
+            'MPC astronomical night (Sun Alt <= -18°)'
+            if any(dataframe is not None and 'Sun Alt' in dataframe.columns
+                   for dataframe in night_ephem_dict.values())
+            else 'Astronomical night (Astropy Sun Alt <= -18°)'
+        )
+        ax.axvspan(night_start, night_end, facecolor='#1f2d3d', alpha=0.12,
+                   label=night_label, zorder=1)
         ax.axvline(night_start, color='#0f172a', linestyle='--', linewidth=1.5, alpha=0.9, zorder=4)
         ax.axvline(night_end, color='#0f172a', linestyle='--', linewidth=1.5, alpha=0.9, zorder=4)
         ax.annotate(
@@ -559,20 +682,147 @@ def get_object_ephemeris(object_name, obs_code=DEFAULT_OBS_CODE, obj_type=DEFAUL
     raise KeyError(f"Object {object_name!r} was not found in the MPC ephemeris response.")
 
 
-def plot_object_altitude(object_name, obs_code=DEFAULT_OBS_CODE,
-                         obj_type=DEFAULT_OBJ_TYPE, reference_date=None,
-                         ephemeris_dataframe=None, use_cache=False,
-                         step_minutes=10):
+def _plot_object_altitude_group(
+    object_ephemerides: dict[str, pd.DataFrame],
+    obs_code: str,
+    reference_date: date | datetime | str | None,
+    altitude_min: float,
+    step_minutes: int,
+) -> plt.Figure:
+    """Plot up to three object altitude curves against the same night and Moon.
+
+    Night bounds are calculated from the Sun at the observatory, independently
+    of the selected objects' MPC sampling cadence.
+    """
+    if not object_ephemerides or len(object_ephemerides) > 3:
+        raise ValueError("A chart must contain between one and three objects.")
+    if any(not isinstance(dataframe, pd.DataFrame) or dataframe.empty
+           for dataframe in object_ephemerides.values()):
+        raise ValueError("Every selected object must have ephemeris rows.")
+
+    if reference_date is None:
+        reference_date = pd.Timestamp.now(tz="UTC").date()
+    elif isinstance(reference_date, str):
+        reference_date = datetime.strptime(
+            reference_date.replace("-", "/"), "%Y/%m/%d"
+        ).date()
+    elif hasattr(reference_date, "date"):
+        reference_date = reference_date.date()
+
+    locations = {
+        'Y28': EarthLocation(
+            lat=OASI_LATITUDE_DEG * u.deg,
+            lon=OASI_LONGITUDE_DEG * u.deg,
+            height=0 * u.m,
+        )
+    }
+    if obs_code not in locations:
+        raise ValueError(
+            f"Observatory {obs_code!r} has no OASI/known coordinates "
+            "in this function."
+        )
+    location = locations[obs_code]
+
+    night_grid_start = datetime(
+        reference_date.year, reference_date.month, reference_date.day, 12,
+        tzinfo=timezone.utc,
+    )
+    night_grid = [
+        night_grid_start + timedelta(minutes=max(step_minutes, 5) * index)
+        for index in range(int(24 * 60 / max(step_minutes, 5)) + 1)
+    ]
+    night_start, night_end = _compute_night_bounds(
+        night_grid,
+        obs_code,
+        float(SUN_ALT_LIMIT),
+    )
+    if night_start is None or night_end is None:
+        raise ValueError(
+            "Astronomical night could not be determined for the OASI date. "
+            "Check the requested UTC date and observatory coordinates."
+        )
+
+    plot_start = night_start - timedelta(hours=1)
+    plot_end = night_end + timedelta(hours=1)
+    plot_step = timedelta(minutes=max(step_minutes, 5))
+    plot_times = []
+    moment = plot_start
+    while moment <= plot_end:
+        plot_times.append(moment)
+        moment += plot_step
+
+    plot_times_astropy = Time(plot_times)
+    moon = get_body('moon', plot_times_astropy, location).transform_to(
+        AltAz(obstime=plot_times_astropy, location=location)
+    )
+
+    fig, ax = plt.subplots(figsize=(15, 8), facecolor='white')
+    ax.set_facecolor('#eef1f4')
+    night_label = 'Astronomical night (Astropy Sun Alt <= -18 degrees)'
+    ax.axvspan(
+        night_start, night_end, facecolor='#7f8c9a', alpha=0.58,
+        label=night_label, zorder=0,
+    )
+    ax.axvline(
+        night_start, color='#344054', linestyle='--', linewidth=1.5,
+        label='Astronomical night begins',
+    )
+    ax.axvline(
+        night_end, color='#344054', linestyle='--', linewidth=1.5,
+        label='Astronomical night ends',
+    )
+    for object_name, dataframe in object_ephemerides.items():
+        altitudes = _calculate_object_altitude_curve(
+            dataframe, plot_times, location
+        )
+        ax.plot(
+            plot_times, altitudes, linewidth=2.0, marker=None, linestyle='-',
+            label=f'{object_name} altitude', zorder=3,
+        )
+
+    ax.plot(
+        plot_times, moon.alt.deg, color='#4b5563', linestyle='--',
+        linewidth=2, label='Moon altitude', zorder=2,
+    )
+    ax.axhline(
+        altitude_min, color='crimson', linestyle=':', linewidth=1.5,
+        label=f'{altitude_min:g}-degree altitude limit', zorder=2,
+    )
+    ax.set_ylim(0, 90)
+    ax.set_xlim(plot_start, plot_end)
+    ax.set_xlabel('UTC time')
+    ax.set_ylabel('Altitude (degrees)')
+    object_names = ', '.join(object_ephemerides)
+    ax.set_title(
+        f'{object_names} astronomical-night altitude - OASI ({obs_code}) - '
+        f'{reference_date.strftime("%Y/%m/%d")}'
+    )
+    ax.xaxis.set_major_formatter(
+        mdates.DateFormatter('%Y/%m/%d %H:%M', tz=timezone.utc)
+    )
+    ax.xaxis.set_major_locator(mdates.HourLocator(interval=1, tz=timezone.utc))
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='upper right', frameon=True, fontsize=8)
+    fig.autofmt_xdate()
+    plt.tight_layout()
+    plt.show()
+    return fig
+
+
+def plot_object_altitude(
+    object_name: str,
+    obs_code: str = DEFAULT_OBS_CODE,
+    obj_type: str = DEFAULT_OBJ_TYPE,
+    reference_date: date | datetime | str | None = None,
+    ephemeris_dataframe: pd.DataFrame | None = None,
+    use_cache: bool = False,
+    step_minutes: int = 10,
+) -> plt.Figure:
     """Plot one object's altitude and Sun/Moon comparison for OASI.
 
     The object's curve uses the changing MPC RA/Dec ephemeris rows and is
-    transformed to OASI AltAz coordinates. Values are interpolated to a fine
-    UTC timeline, so the curve is smooth without inventing object altitude
-    values or treating ``Object Alt`` as a continuous measurement. Solar
-    twilight determines the exact shaded astronomical-night interval; the Moon
-    altitude is calculated by Astropy at OASI (Y28). The shaded
-    period marks astronomical night (Sun altitude <= -18 degrees), while
-    vertical dashed markers show sunrise and sunset.
+    transformed to OASI AltAz coordinates. The shaded period marks
+    astronomical night (Sun altitude <= -18 degrees).
 
     Args:
         object_name: Temporary MPC designation, such as ``CEXJ3W2``.
@@ -586,10 +836,6 @@ def plot_object_altitude(object_name, obs_code=DEFAULT_OBS_CODE,
 
     Returns:
         matplotlib.figure.Figure: The generated figure.
-
-    Raises:
-        ValueError: If no usable object rows or observatory location exist.
-        KeyError: If ephemeris_dataframe is omitted and object_name is not in MPC.
     """
     if ephemeris_dataframe is None:
         ephemeris_dataframe = get_object_ephemeris(
@@ -599,93 +845,13 @@ def plot_object_altitude(object_name, obs_code=DEFAULT_OBS_CODE,
             reference_date=None,
             use_cache=use_cache,
         )
-
-    if not isinstance(ephemeris_dataframe, pd.DataFrame) or ephemeris_dataframe.empty:
-        raise ValueError("The object ephemeris contains no rows.")
-
-    if reference_date is None:
-        reference_date = pd.Timestamp.now(tz="UTC").date()
-    elif isinstance(reference_date, str):
-        reference_date = datetime.strptime(reference_date.replace("-", "/"), "%Y/%m/%d").date()
-    elif hasattr(reference_date, "date"):
-        reference_date = reference_date.date()
-
-    locations = {'Y28': EarthLocation(lat=-22.5 * u.deg, lon=-43.5 * u.deg, height=0 * u.m)}
-    if obs_code not in locations:
-        raise ValueError(f"Observatory {obs_code!r} has no OASI/known coordinates in this function.")
-    location = locations[obs_code]
-
-    night_grid_start = datetime(reference_date.year, reference_date.month, reference_date.day, 12,
-                                tzinfo=timezone.utc)
-    night_grid = []
-    moment = night_grid_start
-    while moment <= night_grid_start + timedelta(hours=24):
-        night_grid.append(moment)
-        moment += timedelta(minutes=max(step_minutes, 5))
-
-    night_start, night_end = _compute_night_bounds(
-        night_grid, obs_code, float(SUN_ALT_LIMIT)
+    return _plot_object_altitude_group(
+        {object_name: ephemeris_dataframe},
+        obs_code=obs_code,
+        reference_date=reference_date,
+        altitude_min=DEFAULT_ALT_MIN,
+        step_minutes=step_minutes,
     )
-    if night_start is None or night_end is None:
-        raise ValueError(
-            "Astronomical night could not be determined for the OASI date. "
-            "Check the requested UTC date and observatory coordinates."
-        )
-
-    plot_start = night_start - timedelta(hours=1)
-    plot_end = night_end + timedelta(hours=1)
-    plot_times = []
-    moment = plot_start
-    plot_step = timedelta(minutes=max(step_minutes, 5))
-    while moment <= plot_end:
-        plot_times.append(moment)
-        moment += plot_step
-
-    object_altitudes_in_night = _calculate_object_altitude_curve(
-        ephemeris_dataframe, plot_times, location
-    )
-
-    moon_times = plot_times
-    astropy_moon_times = Time(moon_times)
-    moon = get_body('moon', astropy_moon_times, location).transform_to(
-        AltAz(obstime=astropy_moon_times, location=location)
-    )
-    moon_altitudes = moon.alt.deg
-
-    fig, ax = plt.subplots(figsize=(15, 8), facecolor='white')
-    ax.set_facecolor('#eef1f4')
-
-    ax.axvspan(night_start, night_end, facecolor='#7f8c9a', alpha=0.58,
-               label='Astronomical night (Sun <= -18 degrees)', zorder=0)
-    ax.axvline(night_start, color='#344054', linestyle='--', linewidth=1.5,
-               label='Astronomical night begins')
-    ax.axvline(night_end, color='#344054', linestyle='--', linewidth=1.5,
-               label='Astronomical night ends')
-
-    ax.plot(plot_times, object_altitudes_in_night,
-            color='#2563eb', linewidth=2.0, marker=None,
-            linestyle='-', label=f"{object_name} altitude", zorder=3)
-    ax.plot(moon_times, moon_altitudes, color='#4b5563', linestyle='--', linewidth=2,
-            label='Moon altitude', zorder=2)
-    ax.axhline(10, color='crimson', linestyle=':', linewidth=1.5,
-               label='10-degree altitude limit', zorder=2)
-
-    ax.set_ylim(0, 90)
-    ax.set_xlim(plot_start, plot_end)
-    ax.set_xlabel('UTC time')
-    ax.set_ylabel('Altitude (degrees)')
-    ax.set_title(
-        f'{object_name} astronomical-night altitude - OASI ({obs_code}) - '
-        f'{reference_date.strftime("%Y/%m/%d")}'
-    )
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y/%m/%d %H:%M', tz=timezone.utc))
-    ax.xaxis.set_major_locator(mdates.HourLocator(interval=1, tz=timezone.utc))
-    ax.grid(True, alpha=0.3)
-    ax.legend(loc='upper right', frameon=True, fontsize=8)
-    fig.autofmt_xdate()
-    plt.tight_layout()
-    plt.show()
-    return fig
 
 
 def _overlay_sun_moon(ax, time_points, obs_code):
@@ -698,7 +864,7 @@ def _overlay_sun_moon(ax, time_points, obs_code):
     """
     # Observatory locations (same as in _calculate_altitudes_astropy)
     locations = {
-        'Y28': {'lat': -22.5, 'lon': -43.5},
+        'Y28': {'lat': OASI_LATITUDE_DEG, 'lon': OASI_LONGITUDE_DEG},
     }
 
     if obs_code not in locations:

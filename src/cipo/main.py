@@ -1,5 +1,9 @@
 """High-level workflows for retrieving and analyzing MPC ephemerides."""
 
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from math import isfinite
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -7,10 +11,17 @@ from astropy import units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 
-from .config import DEFAULT_ALT_MIN, DEFAULT_DUR_MIN, DEFAULT_OBJ_TYPE, DEFAULT_OBS_CODE
+from .config import (
+    DEFAULT_ALT_MIN,
+    DEFAULT_DUR_MIN,
+    DEFAULT_MAGNITUDE_MAX,
+    DEFAULT_OBJ_TYPE,
+    DEFAULT_OBS_CODE,
+)
 from .downloader import _download_mpc_table, _get_mpc_url, fetch_mpc_data  # noqa: F401
 from .filter import _filter_ephemerides_by_date, filter_visible_objects
 from .graphics import (
+    _plot_object_altitude_group,
     get_object_ephemeris,
     plot_object_altitude,
     plot_visibility_from_mpc,
@@ -77,7 +88,9 @@ def analyze_ephemeris_objects(
 
     Args:
         reference_date: Optional UTC calendar date. When provided, visibility
-            analysis and plotting use only MPC rows for that date.
+            windows must start on that date; following-day MPC rows can complete
+            a window that crosses UTC midnight. Plots remain limited to the
+            requested date.
     """
     text = fetch_mpc_data(obj_type, obs_code, use_cache=False)
     if not text:
@@ -88,12 +101,17 @@ def analyze_ephemeris_objects(
         print("No ephemeris data could be parsed.")
         return pd.DataFrame()
 
-    ephem_dict = _filter_ephemerides_by_date(ephem_dict, reference_date)
-    if not ephem_dict:
+    plot_ephem_dict = _filter_ephemerides_by_date(ephem_dict, reference_date)
+    if not plot_ephem_dict:
         print(f"No MPC ephemeris rows are available for {pd.Timestamp(reference_date).date()}.")
         return pd.DataFrame()
 
-    df_visible = filter_visible_objects(ephem_dict, altitude_min, duration_min)
+    df_visible = filter_visible_objects(
+        ephem_dict,
+        altitude_min,
+        duration_min,
+        reference_date=reference_date,
+    )
     if df_visible.empty and not (plot and plot_all):
         print("No visible objects found with the current criteria.")
         return df_visible
@@ -127,7 +145,8 @@ def analyze_ephemeris_objects(
             n_hours=24,
             step_minutes=10,
             plot_all=plot_all,
-            ephem_dict=ephem_dict,
+            ephem_dict=plot_ephem_dict,
+            night_ephem_dict=ephem_dict,
         )
 
     return df_visible
@@ -155,7 +174,9 @@ def get_prioritized_observable_objects(
         magnitude_max: Inclusive upper limit for the MPC V magnitude.
         altitude_min: Strict lower limit for maximum object altitude, in degrees.
         duration_min: Minimum visibility-window duration, in minutes.
-        reference_date: UTC calendar date to analyze. Defaults to today in UTC.
+        reference_date: UTC calendar date on which a visibility window must
+            start. Following-day rows may complete a window across midnight.
+            Defaults to today in UTC.
 
     Returns:
         pandas.DataFrame: Ranked candidates with a one-based ``Prioridade``
@@ -198,6 +219,298 @@ def get_prioritized_observable_objects(
         range(1, len(ranked_objects) + 1),
     )
     return ranked_objects
+
+
+def select_and_plot_objects(
+    selection_mode: str = "magnitude",
+    object_names: Sequence[str] | str | None = None,
+    magnitude_max: float = DEFAULT_MAGNITUDE_MAX,
+    obs_code: str = DEFAULT_OBS_CODE,
+    obj_type: str = DEFAULT_OBJ_TYPE,
+    reference_date: date | datetime | str | None = None,
+    altitude_min: float = DEFAULT_ALT_MIN,
+    use_cache: bool = False,
+    step_minutes: int = 10,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], list[plt.Figure]]:
+    """Select MPC objects by magnitude or designation and plot them in groups.
+
+    The MPC response is fetched and parsed once. Magnitude selection includes
+    objects whose first available MPC ``V`` value is at most ``magnitude_max``.
+    Manual selection preserves the supplied designation order. Each object is
+    plotted exactly once, in charts containing no more than three objects.
+
+    Args:
+        selection_mode: ``"magnitude"`` or ``"manual"``.
+        object_names: Designation or sequence of designations for manual mode.
+            A comma-separated string is also accepted.
+        magnitude_max: Inclusive MPC V-magnitude limit for magnitude mode.
+        obs_code: MPC observatory code.
+        obj_type: MPC confirmation page, either ``"NEOCP"`` or ``"PCCP"``.
+        reference_date: UTC date to display; defaults to today's UTC date.
+        altitude_min: Altitude threshold shown on the charts, in degrees.
+        use_cache: Whether to use the downloader cache.
+        step_minutes: Time interval for chart calculations, in minutes.
+
+    Returns:
+        A tuple containing the selection table (designation and V magnitude),
+        selected MPC ephemerides keyed by designation, and generated figures.
+
+    Raises:
+        ValueError: If the mode, magnitude limit, or manual selection is invalid,
+            or if the MPC response contains no parseable ephemerides.
+        KeyError: If a manually requested designation is absent from the MPC
+            response.
+    """
+    mode = str(selection_mode).strip().lower()
+    if mode not in {"magnitude", "manual"}:
+        raise ValueError("selection_mode must be 'magnitude' or 'manual'.")
+
+    text = fetch_mpc_data(obj_type, obs_code, use_cache=use_cache)
+    if not text:
+        raise ValueError("The MPC ephemeris request returned no data.")
+    ephemerides = parse_mpc_data(text)
+    if not ephemerides:
+        raise ValueError("No ephemerides could be parsed from the MPC response.")
+
+    available = {
+        str(name).strip().upper(): (name, dataframe)
+        for name, dataframe in ephemerides.items()
+    }
+    if mode == "manual":
+        if isinstance(object_names, str):
+            requested_names = object_names.split(",")
+        elif object_names is not None:
+            requested_names = list(object_names)
+        else:
+            requested_names = []
+        requested_names = [str(name).strip() for name in requested_names if str(name).strip()]
+        if not requested_names:
+            raise ValueError(
+                "Provide at least one object designation in manual mode."
+            )
+
+        selected = []
+        seen = set()
+        missing = []
+        for requested_name in requested_names:
+            normalized = requested_name.upper()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            if normalized not in available:
+                missing.append(requested_name)
+            else:
+                selected.append(available[normalized])
+        if missing:
+            raise KeyError(
+                "Objects not found in the MPC ephemeris response: "
+                + ", ".join(missing)
+            )
+    else:
+        try:
+            magnitude_max = float(magnitude_max)
+        except (TypeError, ValueError) as error:
+            raise ValueError("magnitude_max must be a finite number.") from error
+        if not isfinite(magnitude_max):
+            raise ValueError("magnitude_max must be a finite number.")
+
+        selected = []
+        for name, dataframe in ephemerides.items():
+            if dataframe.empty or "V" not in dataframe.columns:
+                continue
+            magnitude = pd.to_numeric(dataframe["V"], errors="coerce").dropna()
+            if not magnitude.empty and magnitude.iloc[0] <= magnitude_max:
+                selected.append((name, dataframe))
+        selected.sort(
+            key=lambda item: (
+                float(pd.to_numeric(item[1]["V"], errors="coerce").dropna().iloc[0]),
+                str(item[0]).upper(),
+            )
+        )
+
+    selection = pd.DataFrame([
+        {
+            "Temp Desig": name,
+            "V": (
+                pd.to_numeric(dataframe["V"], errors="coerce").dropna().iloc[0]
+                if "V" in dataframe.columns
+                and not pd.to_numeric(dataframe["V"], errors="coerce").dropna().empty
+                else float("nan")
+            ),
+        }
+        for name, dataframe in selected
+    ], columns=["Temp Desig", "V"])
+    selected_ephemerides = {
+        name: dataframe.copy()
+        for name, dataframe in selected
+    }
+    figures = plot_selected_objects(
+        selected_ephemerides,
+        obs_code=obs_code,
+        reference_date=reference_date,
+        altitude_min=altitude_min,
+        step_minutes=step_minutes,
+    )
+    return selection, selected_ephemerides, figures
+
+
+def select_candidate_objects(
+    candidates: pd.DataFrame,
+    selection_mode: str,
+    object_names: Sequence[str] | str | None = None,
+    parameter: str | None = None,
+    operator: str = "<=",
+    threshold: float | None = None,
+) -> pd.DataFrame:
+    """Select rows from a visibility-filtered candidate table.
+
+    Manual selection follows the requested designation order. Parameter
+    selection compares a numeric candidate-table column with a threshold.
+    """
+    if not isinstance(candidates, pd.DataFrame):
+        raise ValueError("candidates must be a pandas DataFrame.")
+    if candidates.empty and "Temp Desig" not in candidates:
+        return candidates.copy()
+    if "Temp Desig" not in candidates:
+        raise ValueError("candidates must be a DataFrame with a 'Temp Desig' column.")
+
+    mode = str(selection_mode).strip().lower()
+    if mode == "manual":
+        if isinstance(object_names, str):
+            requested = object_names.split(",")
+        elif object_names is not None:
+            requested = list(object_names)
+        else:
+            requested = []
+        requested = [str(name).strip() for name in requested if str(name).strip()]
+        if not requested:
+            raise ValueError("Provide at least one designation for manual selection.")
+
+        by_name = {}
+        for index, value in candidates["Temp Desig"].items():
+            by_name.setdefault(str(value).strip().upper(), index)
+        selected_indices = []
+        missing = []
+        seen = set()
+        for name in requested:
+            normalized = name.upper()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            if normalized not in by_name:
+                missing.append(name)
+            else:
+                selected_indices.append(by_name[normalized])
+        if missing:
+            raise KeyError(
+                "Designations are not present in the filtered candidate table: "
+                + ", ".join(missing)
+            )
+        return candidates.loc[selected_indices].copy().reset_index(drop=True)
+
+    if mode != "parameter":
+        raise ValueError("selection_mode must be 'manual' or 'parameter'.")
+    if not parameter or parameter not in candidates.columns:
+        raise ValueError(
+            f"parameter must name a column in candidates; available columns: "
+            f"{', '.join(map(str, candidates.columns))}."
+        )
+    if operator not in {"<", "<=", ">", ">=", "=="}:
+        raise ValueError("operator must be one of '<', '<=', '>', '>=', or '=='.")
+    try:
+        numeric_threshold = float(threshold)
+    except (TypeError, ValueError) as error:
+        raise ValueError("threshold must be a finite number.") from error
+    if not isfinite(numeric_threshold):
+        raise ValueError("threshold must be a finite number.")
+
+    numeric_values = pd.to_numeric(candidates[parameter], errors="coerce")
+    comparisons = {
+        "<": numeric_values.lt,
+        "<=": numeric_values.le,
+        ">": numeric_values.gt,
+        ">=": numeric_values.ge,
+        "==": numeric_values.eq,
+    }
+    return candidates.loc[comparisons[operator](numeric_threshold)].copy().reset_index(drop=True)
+
+
+def get_selected_object_ephemerides(
+    object_names: Sequence[str] | str,
+    obs_code: str = DEFAULT_OBS_CODE,
+    obj_type: str = DEFAULT_OBJ_TYPE,
+    use_cache: bool = False,
+) -> dict[str, pd.DataFrame]:
+    """Fetch one MPC response and return ephemerides for selected designations."""
+    if isinstance(object_names, str):
+        requested_names = object_names.split(",")
+    else:
+        requested_names = list(object_names)
+    requested_names = [str(name).strip() for name in requested_names if str(name).strip()]
+    if not requested_names:
+        return {}
+
+    text = fetch_mpc_data(obj_type, obs_code, use_cache=use_cache)
+    if not text:
+        raise ValueError("The MPC ephemeris request returned no data.")
+    parsed = parse_mpc_data(text)
+    if not parsed:
+        raise ValueError("No ephemerides could be parsed from the MPC response.")
+
+    by_name = {
+        str(name).strip().upper(): (name, dataframe)
+        for name, dataframe in parsed.items()
+    }
+    selected = {}
+    missing = []
+    seen = set()
+    for requested_name in requested_names:
+        normalized = requested_name.upper()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        result = by_name.get(normalized)
+        if result is None:
+            missing.append(requested_name)
+        else:
+            name, dataframe = result
+            selected[name] = dataframe.copy()
+    if missing:
+        raise KeyError(
+            "Objects not found in the MPC ephemeris response: "
+            + ", ".join(missing)
+        )
+    return selected
+
+
+def plot_selected_objects(
+    ephemerides: Mapping[str, pd.DataFrame],
+    obs_code: str = DEFAULT_OBS_CODE,
+    reference_date: date | datetime | str | None = None,
+    altitude_min: float = DEFAULT_ALT_MIN,
+    step_minutes: int = 10,
+) -> list[plt.Figure]:
+    """Plot each selected object once in charts of up to three objects.
+
+    Astronomical-night bounds are calculated from the Sun's altitude at the
+    configured observatory, independently of the selected objects' MPC samples.
+    """
+    if not isinstance(ephemerides, Mapping):
+        raise ValueError("ephemerides must map object designations to DataFrames.")
+    items = list(ephemerides.items())
+    figures = []
+    for offset in range(0, len(items), 3):
+        group = items[offset:offset + 3]
+        figures.append(
+            _plot_object_altitude_group(
+                dict(group),
+                obs_code=obs_code,
+                reference_date=reference_date,
+                altitude_min=altitude_min,
+                step_minutes=step_minutes,
+            )
+        )
+    return figures
 
 
 def _extract_constant_coordinates(df_obj):

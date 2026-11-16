@@ -25,6 +25,10 @@ __author__ = "Lucas Correa de Souza, Mario De Pra"
 __all__ = [
     "analyze_ephemeris_objects",
     "get_prioritized_observable_objects",
+    "select_and_plot_objects",
+    "select_candidate_objects",
+    "get_selected_object_ephemerides",
+    "plot_selected_objects",
     "process_mpc_data",
     "get_mpc_ephemeris_max_date_for_observatory",
     "oasi_observation_windows",
@@ -42,4 +46,5 @@ __all__ = [
     "DEFAULT_OBJ_TYPE",
     "DEFAULT_ALT_MIN",
     "DEFAULT_DUR_MIN",
+    "DEFAULT_MAGNITUDE_MAX",
 ]

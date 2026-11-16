@@ -67,28 +67,61 @@ def _normalize_visibility_dataframe(df):
     return df_proc
 
 
-def _filter_ephemerides_by_date(ephem_dict, reference_date):
-    """Keep only MPC rows whose UTC calendar date matches ``reference_date``."""
+def _normalize_reference_date(reference_date):
+    """Return a UTC-midnight timestamp for a reference calendar date."""
     if reference_date is None:
-        return ephem_dict
+        return None
 
     timestamp = pd.Timestamp(reference_date)
     if pd.isna(timestamp):
         raise ValueError("reference_date must be a valid date or datetime")
     if timestamp.tzinfo is not None:
-        timestamp = timestamp.tz_convert("UTC")
-    date_label = timestamp.strftime("%Y %m %d")
+        timestamp = timestamp.tz_convert("UTC").tz_localize(None)
+    return timestamp.normalize()
+
+
+def _filter_ephemerides_by_date(
+    ephem_dict,
+    reference_date,
+    include_following_day=False,
+):
+    """Keep MPC rows from a UTC date, optionally including the following day."""
+    if reference_date is None:
+        return ephem_dict
+
+    timestamp = _normalize_reference_date(reference_date)
+    date_labels = {timestamp.strftime("%Y %m %d")}
+    if include_following_day:
+        date_labels.add(
+            (timestamp + pd.Timedelta(days=1)).strftime("%Y %m %d")
+        )
 
     selected = {}
     for object_name, dataframe in ephem_dict.items():
         if dataframe is None or dataframe.empty or "Date" not in dataframe.columns:
             continue
         matching_rows = dataframe.loc[
-            dataframe["Date"].astype(str).str.strip() == date_label
+            dataframe["Date"].astype(str).str.strip().isin(date_labels)
         ].copy()
         if not matching_rows.empty:
             selected[object_name] = matching_rows
     return selected
+
+
+def _visibility_fraction_interval(value_start, value_end, limit, above):
+    """Return the portion of a linear MPC sample interval meeting a limit."""
+    start_matches = value_start >= limit if above else value_start <= limit
+    end_matches = value_end >= limit if above else value_end <= limit
+
+    if start_matches and end_matches:
+        return 0.0, 1.0
+    if not start_matches and not end_matches:
+        return None
+
+    crossing = (limit - value_start) / (value_end - value_start)
+    if start_matches:
+        return 0.0, crossing
+    return crossing, 1.0
 
 
 def filter_visible_objects(
@@ -100,21 +133,21 @@ def filter_visible_objects(
     """
     Filter visible objects by altitude and duration criteria.
 
-    The logic keeps rows where the object is above the requested altitude and the
-    Sun is below the configured twilight limit. It then identifies contiguous
-    visibility windows separated by gaps larger than 2 hours and returns the best
-    candidate for each object. This is a triage function for provisional MPC data
-    and is intentionally conservative: it ranks apparent visibility, but does not
-    certify that a newly discovered object has a reliable orbit or a successful
-    observing plan.
+    Visibility boundaries are linearly interpolated between adjacent MPC rows
+    that are no more than 2 hours apart. The returned maximum altitude is the
+    highest interpolated value in the best qualifying window; this is an estimate
+    at the cadence and precision of the MPC table, not a new ephemeris. This is
+    a triage function for provisional MPC data and does not certify that a newly
+    discovered object has a reliable orbit or a successful observing plan.
 
     Args:
         ephem_dict: Dictionary mapping object names to pandas DataFrames with
             ephemeris data.
         altitude_min: Minimum object altitude in degrees.
         time_min_minutes: Minimum continuous visibility duration in minutes.
-        reference_date: Optional UTC calendar date to include. Only MPC rows
-            from this date are considered when provided.
+        reference_date: Optional UTC date on which a visibility window must
+            start. Rows from the following UTC date are used to complete
+            windows that cross midnight.
 
     Returns:
         pandas.DataFrame with one row per visible object and columns:
@@ -129,7 +162,12 @@ def filter_visible_objects(
     if not ephem_dict:
         return pd.DataFrame()
 
-    ephem_dict = _filter_ephemerides_by_date(ephem_dict, reference_date)
+    reference_day = _normalize_reference_date(reference_date)
+    ephem_dict = _filter_ephemerides_by_date(
+        ephem_dict,
+        reference_date,
+        include_following_day=reference_day is not None,
+    )
     if not ephem_dict:
         return pd.DataFrame()
 
@@ -143,42 +181,130 @@ def filter_visible_objects(
         if not all(col in df_proc.columns for col in required):
             continue
 
-        df_vis = df_proc[
-            (df_proc['Object Alt'] >= altitude_min) & (df_proc['Sun Alt'] <= SUN_ALT_LIMIT)
-        ].copy()
-        if df_vis.empty:
-            continue
-
-        df_vis['Window_ID'] = (df_vis['Datetime_UTC'].diff() > pd.Timedelta(hours=2)).cumsum()
-        grouped = df_vis.groupby('Window_ID').agg(
-            start=('Datetime_UTC', 'min'),
-            end=('Datetime_UTC', 'max'),
-            max_alt=('Object Alt', 'max'),
-            idx_max=('Object Alt', 'idxmax'),
-            ra=('R.A. (J2000)', 'first'),
-            decl=('Decl', 'first'),
-            v=('V', 'first'),
+        df_proc = (
+            df_proc.sort_values('Datetime_UTC')
+            .drop_duplicates('Datetime_UTC', keep='last')
+            .reset_index(drop=True)
         )
-        grouped['duration_min'] = (grouped['end'] - grouped['start']).dt.total_seconds() / 60.0
+        windows = []
 
-        valid = grouped[grouped['duration_min'] >= time_min_minutes]
-        if valid.empty:
+        for index in range(len(df_proc) - 1):
+            first = df_proc.iloc[index]
+            second = df_proc.iloc[index + 1]
+            elapsed = (second['Datetime_UTC'] - first['Datetime_UTC']).total_seconds()
+            if elapsed <= 0 or elapsed > pd.Timedelta(hours=2).total_seconds():
+                continue
+
+            altitude_interval = _visibility_fraction_interval(
+                first['Object Alt'], second['Object Alt'], altitude_min, above=True
+            )
+            sun_interval = _visibility_fraction_interval(
+                first['Sun Alt'], second['Sun Alt'], SUN_ALT_LIMIT, above=False
+            )
+            if altitude_interval is None or sun_interval is None:
+                continue
+
+            fraction_start = max(altitude_interval[0], sun_interval[0])
+            fraction_end = min(altitude_interval[1], sun_interval[1])
+            if fraction_end <= fraction_start:
+                continue
+
+            start = first['Datetime_UTC'] + pd.to_timedelta(
+                elapsed * fraction_start, unit='s'
+            )
+            end = first['Datetime_UTC'] + pd.to_timedelta(
+                elapsed * fraction_end, unit='s'
+            )
+            segment = {
+                'index': index,
+                'fraction_start': fraction_start,
+                'fraction_end': fraction_end,
+                'start': start,
+                'end': end,
+            }
+
+            if (
+                windows
+                and abs((start - windows[-1]['end']).total_seconds()) < 1e-6
+            ):
+                windows[-1]['segments'].append(segment)
+                windows[-1]['end'] = end
+            else:
+                windows.append({
+                    'start': start,
+                    'end': end,
+                    'segments': [segment],
+                })
+
+        if reference_day is not None:
+            following_day = reference_day + pd.Timedelta(days=1)
+            windows = [
+                window for window in windows
+                if reference_day <= window['start'] < following_day
+            ]
+
+        valid_windows = [
+            window
+            for window in windows
+            if (window['end'] - window['start']).total_seconds() / 60.0
+            >= time_min_minutes
+        ]
+        if not valid_windows:
             continue
 
-        total_min = valid['duration_min'].sum()
-        best_row = valid.loc[valid['max_alt'].idxmax()]
-        best_idx = best_row['idx_max']
+        total_min = sum(
+            (window['end'] - window['start']).total_seconds() / 60.0
+            for window in valid_windows
+        )
+        best_window = None
+        best_max = None
+        for window in valid_windows:
+            for segment in window['segments']:
+                index = segment['index']
+                first = df_proc.iloc[index]
+                second = df_proc.iloc[index + 1]
+                elapsed = (
+                    second['Datetime_UTC'] - first['Datetime_UTC']
+                ).total_seconds()
+                for fraction in (
+                    segment['fraction_start'],
+                    segment['fraction_end'],
+                ):
+                    altitude = first['Object Alt'] + (
+                        second['Object Alt'] - first['Object Alt']
+                    ) * fraction
+                    timestamp = first['Datetime_UTC'] + pd.to_timedelta(
+                        elapsed * fraction, unit='s'
+                    )
+                    is_mpc_sample = fraction in (0.0, 1.0)
+                    candidate = (altitude, timestamp, is_mpc_sample)
+                    if (
+                        best_window is None
+                        or altitude > best_max[0]
+                        or (
+                            altitude == best_max[0]
+                            and is_mpc_sample
+                            and not best_max[2]
+                        )
+                    ):
+                        best_window = window
+                        best_max = candidate
+
+        if best_window is None or best_max is None:
+            continue
+
+        first_window_row = df_proc.iloc[best_window['segments'][0]['index']]
 
         summary.append({
             'Temp Desig': obj_name,
-            'R.A.': best_row['ra'],
-            'Decl.': best_row['decl'],
-            'V': best_row['v'],
-            'Visible_Minutes': int(total_min),
-            'Max_Alt': round(best_row['max_alt'], 1),
-            'Max_Alt_Time_UTC': df_vis.loc[best_idx, 'Datetime_UTC'],
-            'Window_Start_UTC': best_row['start'],
-            'Window_End_UTC': best_row['end'],
+            'R.A.': first_window_row['R.A. (J2000)'],
+            'Decl.': first_window_row['Decl'],
+            'V': first_window_row['V'],
+            'Visible_Minutes': round(total_min, 1),
+            'Max_Alt': round(best_max[0], 1),
+            'Max_Alt_Time_UTC': best_max[1],
+            'Window_Start_UTC': best_window['start'],
+            'Window_End_UTC': best_window['end'],
         })
 
     return pd.DataFrame(summary)

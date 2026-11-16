@@ -8,7 +8,11 @@ from selenium.common.exceptions import InvalidSessionIdException
 
 from cipo.downloader import MPCDriver, fetch_mpc_data
 from cipo.filter import filter_visible_objects
-from cipo.graphics import get_object_ephemeris, plot_object_altitude
+from cipo.graphics import (
+    _compute_night_bounds,
+    get_object_ephemeris,
+    plot_object_altitude,
+)
 from cipo.main import (
     analyze_ephemeris_objects,
     get_oasi_observation_windows,
@@ -120,7 +124,74 @@ Date       UT      R.A. (J2000) Decl.  Elong.  V        Motion     Object     Su
             pd.Timestamp('2026-10-27 23:00:00'),
         )
 
-    def test_filter_visible_objects_uses_only_reference_date(self):
+    def test_filter_visible_objects_interpolates_visibility_boundaries(self):
+        ephem = {'K26A02': pd.DataFrame({
+            'Date': ['2026 01 01'] * 4,
+            'UT': ['20', '21', '22', '23'],
+            'R.A. (J2000)': ['10 00 00'] * 4,
+            'Decl': ['+00 00 00'] * 4,
+            'V': ['19.0'] * 4,
+            'Object Alt': ['5', '15', '15', '5'],
+            'Sun Alt': ['-20', '-10', '-20', '-20'],
+        })}
+
+        result = filter_visible_objects(
+            ephem,
+            altitude_min=10,
+            time_min_minutes=30,
+            reference_date=date(2026, 1, 1),
+        )
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.iloc[0]['Visible_Minutes'], 42.0)
+        self.assertEqual(result.iloc[0]['Max_Alt'], 15.0)
+        self.assertEqual(
+            result.iloc[0]['Max_Alt_Time_UTC'],
+            pd.Timestamp('2026-01-01 22:00:00'),
+        )
+        self.assertEqual(
+            result.iloc[0]['Window_Start_UTC'],
+            pd.Timestamp('2026-01-01 21:48:00'),
+        )
+        self.assertEqual(
+            result.iloc[0]['Window_End_UTC'],
+            pd.Timestamp('2026-01-01 22:30:00'),
+        )
+
+    def test_filter_visible_objects_keeps_window_across_utc_midnight(self):
+        ephem = {'K26A02': pd.DataFrame({
+            'Date': ['2026 01 01'] * 3 + ['2026 01 02'] * 3,
+            'UT': ['21', '22', '23', '00', '01', '02'],
+            'R.A. (J2000)': ['10 00 00'] * 6,
+            'Decl': ['+00 00 00'] * 6,
+            'V': ['19.0'] * 6,
+            'Object Alt': ['30', '40', '50', '40', '20', '5'],
+            'Sun Alt': ['-20'] * 6,
+        })}
+
+        result = filter_visible_objects(
+            ephem,
+            altitude_min=10,
+            time_min_minutes=30,
+            reference_date=date(2026, 1, 1),
+        )
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.iloc[0]['Visible_Minutes'], 280.0)
+        self.assertEqual(
+            result.iloc[0]['Max_Alt_Time_UTC'],
+            pd.Timestamp('2026-01-01 23:00:00'),
+        )
+        self.assertEqual(
+            result.iloc[0]['Window_Start_UTC'],
+            pd.Timestamp('2026-01-01 21:00:00'),
+        )
+        self.assertEqual(
+            result.iloc[0]['Window_End_UTC'],
+            pd.Timestamp('2026-01-02 01:40:00'),
+        )
+
+    def test_filter_visible_objects_uses_reference_date_for_window_start(self):
         dates = ['2026 10 27'] * 4 + ['2026 10 28'] * 4
         ephem = {'K26A02': pd.DataFrame({
             'Date': dates,
@@ -405,14 +476,32 @@ Date       UT      R.A. (J2000) Decl.  Elong.  V        Motion     Object     Su
             fetch_mpc_data('NEOCP', 'y28', use_cache=False)
 
     def test_calculate_observation_windows_returns_new_moon_windows(self):
-        windows = calculate_observation_windows(-22.5, -43.5, 2026, 1)
+        windows = calculate_observation_windows(-8.7887, -38.6874, 2026, 1)
         self.assertTrue(len(windows) > 0)
         self.assertEqual(len(windows[0]), 3)
 
     def test_calculate_site_observation_windows_uses_local_site_geometry(self):
-        windows = calculate_site_observation_windows(-22.5, -43.5, 2026, 1, twilight_alt=-18)
+        windows = calculate_site_observation_windows(
+            -8.7887, -38.6874, 2026, 1, twilight_alt=-18
+        )
         self.assertTrue(len(windows) > 0)
         self.assertEqual(len(windows[0]), 3)
+
+    def test_astropy_night_bounds_use_y28_registered_location(self):
+        time_points = [
+            datetime(2026, 11, 10, hour, tzinfo=timezone.utc)
+            for hour in (21, 22, 23)
+        ]
+
+        night_start, _ = _compute_night_bounds(
+            time_points,
+            'Y28',
+            -18,
+        )
+
+        self.assertIsNotNone(night_start)
+        self.assertGreater(night_start, datetime(2026, 11, 10, 21, 40, tzinfo=timezone.utc))
+        self.assertLess(night_start, datetime(2026, 11, 10, 21, 55, tzinfo=timezone.utc))
 
     def test_calculate_oasi_observation_windows_spans_15_days(self):
         window = calculate_oasi_observation_windows(2026, 1)[0]
@@ -500,6 +589,56 @@ Date       UT      R.A. (J2000) Decl.  Elong.  V        Motion     Object     Su
 
         self.assertIsNotNone(figure)
         self.assertEqual(len(figure.axes), 1)
+
+    def test_plot_night_bounds_use_mpc_sun_altitude(self):
+        ephemeris = pd.DataFrame({
+            'Date': [
+                '2026 01 01', '2026 01 01', '2026 01 01', '2026 01 02',
+            ],
+            'UT': ['21', '22', '23', '00'],
+            'R.A. (J2000)': ['10 00 00'] * 4,
+            'Decl': ['+00 00 00'] * 4,
+            'V': ['19.0'] * 4,
+            'Object Alt': ['30'] * 4,
+            'Sun Alt': ['-10', '-21', '-21', '-10'],
+        })
+        time_points = [
+            datetime(2026, 1, 1, 12, tzinfo=timezone.utc),
+            datetime(2026, 1, 2, 12, tzinfo=timezone.utc),
+        ]
+
+        with patch('cipo.graphics.get_body') as mock_get_body:
+            night_start, night_end = _compute_night_bounds(
+                time_points,
+                'Y28',
+                -18,
+                ephemeris_data=ephemeris,
+            )
+
+            visibility = filter_visible_objects(
+                {'K26A02': ephemeris},
+                altitude_min=10,
+                time_min_minutes=30,
+                reference_date=date(2026, 1, 1),
+            )
+            self.assertEqual(
+                night_start,
+                datetime(2026, 1, 1, 21, 43, 38, 181818, tzinfo=timezone.utc),
+            )
+        self.assertEqual(
+            night_end,
+            datetime(2026, 1, 1, 23, 16, 21, 818182, tzinfo=timezone.utc),
+        )
+        self.assertLess(
+            abs(
+                (
+                    visibility.iloc[0]['Window_Start_UTC']
+                    - pd.Timestamp(night_start).tz_localize(None)
+                ).total_seconds()
+            ),
+            1e-6,
+        )
+        mock_get_body.assert_not_called()
 
 
 if __name__ == '__main__':
