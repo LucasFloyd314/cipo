@@ -1,118 +1,159 @@
-# CIPO - Confirming Interplanetary Object Observatory
+# CIPO
 
-**CIPO** is a Python package for retrieving, parsing, and analyzing unconfirmed object data from the **Minor Planet Center's NEO Confirmation Page (NEOCP)** and **Possible Comet Confirmation Page (PCCP)**. It provides tools to calculate visibility windows, filter by altitude and duration criteria, and schedule observations for a given observatory.
+### Confirming Interplanetary Object Observatory
+
+CIPO is a Python package for retrieving and analyzing provisional targets from the
+[Minor Planet Center](https://minorplanetcenter.net/) (MPC). It supports the
+**NEO Confirmation Page (NEOCP)** and **Possible Comet Confirmation Page (PCCP)**,
+with observatory-aware visibility calculations, candidate ranking, and altitude
+charts.
+
+> [!IMPORTANT]
+> CIPO handles unconfirmed objects. Temporary designations are identifiers, not
+> final MPC classifications or confirmed orbits. Treat ephemerides and visibility
+> estimates as planning data and verify targets with authoritative MPC services
+> before observing.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Candidate Workflows](#candidate-workflows)
+- [Observing Windows](#observing-windows)
+- [Notebooks](#notebooks)
+- [Configuration](#configuration)
+- [Data and Scientific Assumptions](#data-and-scientific-assumptions)
+- [Caching](#caching)
+- [Troubleshooting](#troubleshooting)
+- [Project Structure](#project-structure)
+- [Contributing](#contributing)
+- [References](#references)
+- [Authors](#authors)
+
+---
 
 ## Features
 
-- **Fetch MPC data** via Selenium with automatic caching to reduce network load
-- **Parse ephemeris tables** robustly from MPC pages with fallback strategies for formatting variations
-- **Filter objects** by minimum altitude and continuous visibility duration
-- **Calculate observation windows** based on lunar phases (New Moon periods)
-- **Plot visibility curves** for selected objects during dark-sky intervals
-- **Support multiple object types**: NEOCP (NEOs) and PCCP (possible comets)
-- **Observatory-centric**: Specify any MPC-registered observatory code (e.g., Y28 for OASI/Brazil)
-- **Y28 coordinates**: OASI, Nova Itacuruba (approx. 8.7887° S, 38.6874° W),
-  derived from the MPC observatory registry; longitude is east-positive in CIPO.
+- Retrieve NEOCP or PCCP ephemerides for an MPC observatory code
+- Cache ephemerides locally to reduce requests to MPC
+- Parse provisional ephemeris tables with fixed-width-column and fallback strategies
+- Calculate altitude, astronomical-night, and continuous visibility intervals
+- Filter candidates by altitude, duration, magnitude, and UTC date
+- Rank candidates by maximum altitude, brightness, and visibility duration
+- Select candidates manually or by numeric conditions
+- Plot individual or grouped object-altitude curves with Sun and Moon context
+- Calculate lunar dark-sky windows for a geographic observing site
+
+## Requirements
+
+- Python 3.13 or newer
+- Google Chrome or Chromium for Selenium-based MPC retrieval
+- Network access to the Minor Planet Center
+- A valid three-character or numeric MPC observatory code
 
 ## Installation
 
-### Requirements
-- Python ≥ 3.13
-- Dependencies automatically installed via `pip` or `uv`
+Clone the repository and enter the project directory:
 
-### Setup
+```bash
+git clone https://github.com/LucasFloyd314/cipo.git
+cd cipo
+```
 
-1. Clone the repository:
-   ```bash
-   git clone <repository-url>
-   cd cipo
-   ```
+### Recommended: uv
 
-2. Install in development mode:
-   ```bash
-   uv pip install -e .
-   ```
-   Or with `pip`:
-   ```bash
-   pip install -e .
-   ```
+```bash
+uv sync
+```
 
-3. (Optional) Install development dependencies:
-   ```bash
-   uv pip install -r requirements-dev.txt
-   ```
+For the development environment:
+
+```bash
+uv sync --extra dev
+```
+
+### Alternative: pip
+
+```bash
+python -m pip install -e .
+```
+
+For notebook support:
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+---
 
 ## Quick Start
 
-See [FUNCTION_INDEX.md](FUNCTION_INDEX.md) for an alphabetized index of package
-functions and methods, including internal helpers.
-
-### Notebooks
-
-Most runnable notebooks in `notebooks/` are documented in English. The
-Portuguese-language version of the object-selection workflow is also available:
-
-- `ranked_observable_objects.ipynb`: fetches and ranks candidates by visibility,
-  magnitude, altitude, and duration.
-- `observable_objects.ipynb`: selects objects manually or by an MPC V-magnitude
-  limit, then plots all selected objects in unique groups of up to three.
-- `objetos_observaveis_pt.ipynb`: versão em português do fluxo de seleção,
-  consulta de efemérides e geração de gráficos.
-- `observation_application.ipynb`: demonstrates the basic current-date workflow.
-- `final_observatory_workflow.ipynb`: shows MPC acquisition, parsing, visibility
-  filtering, and observing-window calculations.
-- `visibility_analysis.ipynb` and `visibility_test.ipynb`: demonstrate analysis
-  plots and site-specific observation windows.
-- `mpc_candidate_exploration.ipynb` and `ephemeris_analysis.ipynb`: concise
-  examples of the public CIPO APIs.
-
-### Basic Usage: Analyze Visible Objects
+Analyze today's MPC candidates for OASI (MPC observatory code `Y28`):
 
 ```python
 from cipo import analyze_ephemeris_objects
 
-# Fetch and analyze unconfirmed objects visible from observatory Y28 (OASI, Brazil)
-df = analyze_ephemeris_objects(
-    obs_code='Y28',
-    obj_type='NEOCP',
-    altitude_min=10,      # Minimum 10° altitude
-    duration_min=30,      # Minimum 30 minutes visible
-    plot=True             # Display altitude curves
+visible = analyze_ephemeris_objects(
+    obs_code="Y28",
+    obj_type="NEOCP",
+    altitude_min=10,
+    duration_min=30,
+    plot=True,
 )
 
-print(df[['Temp Desig', 'R.A.', 'Decl.', 'Max_Alt', 'Visible_Minutes']])
+print(
+    visible[
+        [
+            "Temp Desig",
+            "R.A.",
+            "Decl.",
+            "V",
+            "Max_Alt",
+            "Visible_Minutes",
+        ]
+    ]
+)
 ```
 
-For a ranked candidate list, `get_prioritized_observable_objects` performs the
-visibility analysis, magnitude/altitude filtering, and sorting in one call. It
-uses today's UTC date by default and ranks higher altitude first, then brighter
-magnitude, then longer visibility:
+The result is a pandas `DataFrame`. An empty result may mean that no ephemeris
+was available, no object met the filters, or the selected date was not present
+in the MPC response.
+
+## Candidate Workflows
+
+### Rank candidate objects
+
+This workflow applies magnitude and visibility filters and sorts the remaining
+candidates:
 
 ```python
 from cipo import get_prioritized_observable_objects
 
-ranked = get_prioritized_observable_objects(
-    obs_code='Y28',
-    obj_type='NEOCP',
+candidates = get_prioritized_observable_objects(
+    obs_code="Y28",
+    obj_type="NEOCP",
     magnitude_max=18,
     altitude_min=10,
     duration_min=30,
 )
-print(ranked)
+
+print(candidates)
 ```
 
-For a flexible observing list, `select_and_plot_objects` supports selecting
-objects by an inclusive V-magnitude limit or by one or more temporary
-designations. It fetches and parses MPC ephemerides once, then creates charts
-with at most three distinct objects each. The notebook
-`notebooks/observable_objects.ipynb` demonstrates both modes; magnitude
-selection does not itself guarantee visibility.
+By default, the candidate date is the current UTC date. The ranking priority is:
 
-For staged selection and presentation, use `select_candidate_objects` on the
-ranked candidate table, then fetch the chosen ephemerides together with
-`get_selected_object_ephemerides`, and pass them to `plot_selected_objects`.
-Manual selection and numeric column conditions (for example `V <= 18` or
-`Max_Alt >= 40`) are supported:
+1. Maximum altitude, descending
+2. V magnitude, ascending
+3. Visible duration, descending
+
+### Select candidates and plot them
+
+Candidates can be selected by an exact temporary designation or by a numeric
+column condition:
 
 ```python
 from cipo import (
@@ -122,281 +163,282 @@ from cipo import (
     select_candidate_objects,
 )
 
-ranked = get_prioritized_observable_objects(
+candidates = get_prioritized_observable_objects(
     obs_code="Y28",
     obj_type="NEOCP",
     magnitude_max=20,
     altitude_min=10,
     duration_min=30,
 )
+
 selected = select_candidate_objects(
-    ranked,
+    candidates,
     selection_mode="parameter",
     parameter="V",
     operator="<=",
     threshold=18,
 )
+
 ephemerides = get_selected_object_ephemerides(
     selected["Temp Desig"].tolist(),
     obs_code="Y28",
     obj_type="NEOCP",
 )
-figures = plot_selected_objects(ephemerides, obs_code="Y28", altitude_min=10)
 
-manual_selection = select_candidate_objects(
-    ranked,
-    selection_mode="manual",
-    object_names=ranked["Temp Desig"].head(2).tolist(),
+figures = plot_selected_objects(
+    ephemerides,
+    obs_code="Y28",
+    altitude_min=10,
 )
 ```
 
-`process_mpc_data` analyzes today's UTC date by default. The selected date must
-have MPC rows; rows from the following UTC date are used only to complete
-visibility windows crossing midnight. No other date is substituted if the MPC
-has no ephemeris for the selected day. Pass `reference_date` to analyze another
-date:
+For manual selection:
 
 ```python
+selected = select_candidate_objects(
+    candidates,
+    selection_mode="manual",
+    object_names=candidates["Temp Desig"].head(2).tolist(),
+)
+```
+
+`select_and_plot_objects` provides a convenience wrapper for magnitude or
+designation selection:
+
+```python
+from cipo import select_and_plot_objects
+
+ephemerides, figures = select_and_plot_objects(
+    obs_code="Y28",
+    obj_type="NEOCP",
+    magnitude_max=18,
+)
+```
+
+Magnitude selection alone does not guarantee visibility.
+
+### Inspect a specific UTC date
+
+```python
+from datetime import date
 from cipo import process_mpc_data
 
 objects = process_mpc_data(
+    obs_code="Y28",
+    obj_type="NEOCP",
+    reference_date=date(2026, 12, 4),
     interactive_mode=False,
 )
 ```
 
-### Interactive Mode
+If `reference_date` is omitted, CIPO uses the current UTC date. Windows must
+start on the selected UTC date, but MPC rows from the following UTC date may be
+used to complete a visibility window that crosses midnight.
 
-```python
-from cipo import process_mpc_data
+---
 
-# Retrieve and enter interactive mode to inspect specific objects
-df = process_mpc_data(
-    obs_code='Y28',
-    obj_type='NEOCP',
-    interactive_mode=True
-)
-# User can then enter a provisional designation to view details
-```
+## Observing Windows
 
-### Calculate Lunar Observation Windows
+Calculate dark-sky windows around new moons for a geographic observing site:
 
 ```python
 from cipo import calculate_observation_windows
 
-# Find New Moon observation windows (7 days before/after) for the next year
-# OASI/Y28: WGS84 geodetic coordinates; west longitude is negative.
 windows = calculate_observation_windows(
-    latitude=-8.7887,   # OASI/Y28 geodetic latitude (degrees)
-    longitude=-38.6874, # East-positive; MPC lists 321.3126° W
+    latitude=-8.7887,
+    longitude=-38.6874,
     start_year=2026,
-    num_years=1
+    num_years=1,
 )
 
 for start, new_moon, end in windows:
     print(
-        f"Window: {start:%Y/%m/%d} to {end:%Y/%m/%d} "
-        f"(New Moon: {new_moon:%Y/%m/%d})"
+        f"Window: {start:%Y/%m/%d} to {end:%Y/%m/%d}; "
+        f"new moon: {new_moon:%Y/%m/%d}"
     )
 ```
 
-### Date and time formatting
+For longitude, CIPO follows the east-positive convention: OASI/Y28 uses
+`38.6874° W` as `-38.6874`.
 
-Dates shown in CIPO's observation-window labels and plot axes use
-`YYYY/MM/DD` (year/month/day). MPC ephemeris input keeps the source format
-`YYYY MM DD`, and APIs continue to return date or timestamp objects rather than
-formatted strings where applicable. Ephemeris and plot times are UTC.
+---
+
+## Notebooks
+
+The [notebooks](notebooks/) directory contains executable examples:
+
+| Notebook | Purpose |
+| --- | --- |
+| [observable_objects.ipynb](notebooks/observable_objects.ipynb) | Magnitude-based selection, candidate ranking, and grouped plots |
+| [objetos_observaveis_pt.ipynb](notebooks/objetos_observaveis_pt.ipynb) | Portuguese version of the candidate-selection workflow |
+| [visibility_test.ipynb](notebooks/visibility_test.ipynb) | Site-specific visibility testing |
+
+Notebook parameters are not hidden in source modules. Most examples expose the
+observatory code, object-page type, altitude limit, duration, and date near the
+top of the notebook.
+
+A complete alphabetical API index is available in
+[FUNCTION_INDEX.md](FUNCTION_INDEX.md).
+
+---
 
 ## Configuration
 
-Edit [src/cipo/config.py](src/cipo/config.py) to customize default parameters:
+The central defaults are in [src/cipo/config.py](src/cipo/config.py):
 
 ```python
-# User Configuration
-OBS_CODE = 'Y28'                # Your observatory's MPC code
-OBJ_TYPE = 'NEOCP'              # 'NEOCP' or 'PCCP'
-ALTITUDE_MIN = 10               # Minimum altitude (degrees)
-DURATION_MIN = 30               # Minimum duration (minutes)
-SUN_ALT_LIMIT = -18             # Sun altitude for astronomical night
-MAGNITUDE_MAX = 20.0            # Inclusive MPC V-magnitude selection limit
+# Site and candidate defaults
+OBS_CODE = "Y28"
+OBJ_TYPE = "NEOCP"
+ALTITUDE_MIN = 10
+DURATION_MIN = 30
+SUN_ALT_LIMIT = -18
+MAGNITUDE_MAX = 20.0
 
-# Program Configuration
-USE_CACHE = True                # Cache ephemeris locally
-CACHE_DIR = "./cache"           # Cache directory
-REQUESTS_TIMEOUT = 15           # Network timeout (seconds)
-SELENIUM_IMPLICIT_WAIT = 10     # Browser implicit wait (seconds)
+# Network and cache defaults
+USE_CACHE = True
+CACHE_DIR = "./cache"
+REQUESTS_TIMEOUT = 15
+SELENIUM_IMPLICIT_WAIT = 10
+SELENIUM_PAGE_LOAD_WAIT = 15
 ```
 
-## Data Sources
+You can pass observatory and filtering parameters directly to public functions
+instead of editing the module.
 
-- **Minor Planet Center** (https://minorplanetcenter.net/): NEOCP and PCCP confirmation pages
-- **JPL Ephemeris (DE421)**: For lunar phase calculations (included in Skyfield)
-- **Observatory Codes**: MPC-registered three-character codes (e.g., Y28, 500, 688)
+## Data and Scientific Assumptions
 
-## Module Overview
+- **Source:** the MPC NEOCP/PCCP confirmation pages
+- **Time scale:** UTC for ephemerides and visibility calculations
+- **Equatorial frame:** J2000 right ascension and declination
+- **Horizontal frame:** local altitude and azimuth
+- **Astronomical night:** Sun altitude below `-18°`
+- **Refraction:** not applied by CIPO's core altitude calculations
+- **Observatory coordinates:** Y28/OASI is approximately `-8.7887°` latitude and
+  `-38.6874°` longitude in the WGS84 geodetic system
+- **Altitude interpolation:** MPC rows are interpolated where appropriate; results
+  are estimates limited by ephemeris cadence and source precision
+- **Window duration:** summed qualifying minutes across separate continuous
+  visibility intervals
+- **Date format:** labels and plot axes use `YYYY/MM/DD`; MPC input remains
+  `YYYY MM DD`
 
-### `config.py`
-Central configuration for observatory, observation criteria, and plotting parameters.
+The MPC ephemerides describe unconfirmed targets. CIPO does not turn a
+temporary designation into a confirmed designation, object type, or orbital
+classification.
 
-### `downloader.py`
-- `fetch_mpc_data()`: Fetch ephemeris text via Selenium with caching
-- `_download_mpc_table()`: Download summary table of unconfirmed objects
-- `MPCDriver`: Singleton manager for ChromeDriver (headless browser)
+## Caching
 
-### `parser.py`
-- `parse_mpc_data()`: Extract ephemeris tables using position-based column parsing with fallback strategies
+Caching is enabled by default and stores ephemerides below `CACHE_DIR`:
 
-### `filter.py`
-- `filter_visible_objects()`: Filter objects by altitude and duration criteria during astronomical night
-  - Interpolates altitude and twilight crossings between MPC rows no more than
-    two hours apart. `Visible_Minutes` is the summed duration of qualifying
-    windows; `Window_Start_UTC` and `Window_End_UTC` describe the qualifying
-    window with the highest altitude. These values are estimates limited by
-    the cadence and precision of the MPC ephemeris table. When a reference UTC
-    date is selected, windows must start on that date, but following-day MPC
-    rows are included so a window crossing midnight is not truncated.
-
-### `main.py`
-High-level workflows:
-- `analyze_ephemeris_objects()`: Fetch, parse, filter, and plot ephemeris data
-- `get_prioritized_observable_objects()`: Fetch, filter, and rank observable
-  candidates by altitude, magnitude, and visible duration
-- `process_mpc_data()`: Visibility analysis with optional date filtering,
-  plotting, and interactive inspection
-
-### `visibility.py`
-- `calculate_observation_windows()`: Identify New Moon observation windows for given location and year range
-
-### `graphics.py`
-Advanced plotting utilities (optional module for extended visualization):
-- `plot_visibility_from_mpc()` and `plot_object_altitude()`: Generate altitude
-  curves with Sun/Moon overlays. When MPC `Sun Alt` samples are present, the
-  shaded astronomical-night interval uses those same samples and interpolated
-  crossings as the visibility filter; Astropy is used for twilight only when
-  MPC Sun-altitude data is unavailable.
-- Coordinate conversion utilities (RA/Dec ↔ degrees)
-- Manual astronomical altitude calculations
-
-## Workflow: From Unconfirmed to Observable
-
-1. **Retrieve unconfirmed objects**: `fetch_mpc_data(obs_code='Y28', obj_type='NEOCP')`
-   - Uses Selenium to interact with MPC form
-   - Caches results for reuse
-   
-2. **Parse ephemeris**: `parse_mpc_data(text)`
-   - Extracts Date, UT, RA, Dec, altitude, magnitude for each object
-   - Handles formatting variations
-   
-3. **Filter by visibility**: `filter_visible_objects(ephem_dict, altitude_min=10, time_min_minutes=30)`
-   - Interpolates continuous visibility windows from MPC altitude and Sun-altitude samples
-   - Removes rows during daylight or below altitude limit
-   
-4. **Display & analyze**: `analyze_ephemeris_objects(..., plot=True)`
-   - Returns summary DataFrame
-   - Plots altitude curves for selected night interval
-
-## Key Scientific Assumptions
-
-- **Time scale**: UTC throughout (MPC standard)
-- **Coordinate frame**: J2000 equatorial (RA/Dec in ephemeris tables)
-- **Astronomical night**: Sun below -18° altitude
-- **Geodetic coordinates**: OASI/Y28 is approximately 8.7887° S, 38.6874° W,
-  derived from the official MPC parallax factors and converted to WGS84 latitude.
-- **Horizontal coordinates**: Altitude (0° = horizon, 90° = zenith) and azimuth computed in local frame
-- **Refraction**: Not applied in altitude calculations (use Astropy for refined results)
-
-## Caching Strategy
-
-By default, CIPO caches ephemeris data to `./cache/` to reduce MPC server load:
-
-```
+```text
 cache/
 ├── ephem_NEOCP_Y28.pkl
 └── ephem_PCCP_Y28.pkl
 ```
 
-To refresh, delete the cache file or set `USE_CACHE=False` in config.
-
-## Troubleshooting
-
-### "No ephemeris available for today"
-- Observatory code may not be registered with MPC or has no reported observations
-- Check observatory code: https://minorplanetcenter.net/iau/lists/ObsCodes.html
-- Try again later if the confirmation page has not received observations yet
-
-### Chrome/Selenium errors
-- Ensure Chrome/Chromium is installed: `google-chrome --version`
-- Or install via webdriver-manager (automatic): `pip install webdriver-manager`
-
-### Parsing failures
-- MPC page layout may have changed; parser uses fallback strategies but may need updates
-- Check raw page text: `text = fetch_mpc_data('NEOCP', 'Y28'); print(text[:1000])`
-
-### Slow performance
-- Enable caching (`USE_CACHE=True` in config)
-- Increase `SELENIUM_IMPLICIT_WAIT` and `SELENIUM_PAGE_LOAD_WAIT` if page takes time to load
-
-## Example: Complete Analysis
+To disable caching for one workflow, use `use_cache=False` where supported.
+To refresh cached data manually, delete the relevant file or set:
 
 ```python
-from cipo import analyze_ephemeris_objects, calculate_observation_windows
-
-# Get lunar observation windows for 2026
-windows = calculate_observation_windows(-8.7887, -38.6874, 2026, 1)
-print(f"Dark windows: {len(windows)}")
-
-# Analyze visible objects during the first dark window
-start, _, end = windows[0]
-print(f"\nObjects visible during {start} to {end}:")
-
-df = analyze_ephemeris_objects(
-    obs_code='Y28',
-    obj_type='NEOCP',
-    altitude_min=20,
-    duration_min=60,
-    plot=True
-)
-
-if not df.empty:
-    print("\nTop 5 highest-altitude objects:")
-    print(df.nlargest(5, 'Max_Alt')[['Temp Desig', 'R.A.', 'Decl.', 'Max_Alt']])
-else:
-    print("No visible objects found.")
-```
-
-## Contributing
-
-Contributions are welcome! Please:
-1. Ensure all functions have docstrings
-2. Add type hints
-3. Run tests and validate against live MPC data
-4. Update documentation if behavior changes
-
-## License
-
-[Add license information here]
-
-## References
-
-- Minor Planet Center: https://minorplanetcenter.net/
-- Skyfield Astronomy Library: https://rhodesmill.org/skyfield/
-- JPL Horizons System: https://ssd.jpl.nasa.gov/horizons/
-- MPC Observatory Codes: https://minorplanetcenter.net/iau/lists/ObsCodes.html
-
-## Authors
-
-- **Lucas Correa de Souza** (lucascorreasouza@id.uff.br)
-- **Mario De Pra** (depra@on.br)
-
-## Citation
-
-If you use CIPO in your research, please cite:
-
-```
-Correa de Souza, L., & De Pra, M. (2026). CIPO: Confirming Interplanetary Object Observatory. 
-https://github.com/[repository]
+USE_CACHE = False
 ```
 
 ---
 
-**Last updated**: 2026-09-01  
-**Version**: 0.1.0
+## Troubleshooting
+
+### No ephemeris is available
+
+- Verify that the MPC observatory code exists and is valid.
+- Try the opposite confirmation-page type: `NEOCP` or `PCCP`.
+- The selected UTC date may not have MPC rows yet.
+- An MPC update or network request may still be in progress.
+
+The MPC observatory-code registry is available at:
+<https://minorplanetcenter.net/iau/lists/ObsCodes.html>
+
+### Selenium or Chrome fails
+
+Confirm that Chrome or Chromium is installed:
+
+```bash
+google-chrome --version
+```
+
+You can increase browser wait times in [src/cipo/config.py](src/cipo/config.py),
+but this may not resolve a missing browser or network restriction.
+
+### MPC parsing fails
+
+- MPC table markup or fixed-width formatting may have changed.
+- Check the raw response from `fetch_mpc_data()` before filtering.
+- Add or update fixture-backed tests when changing the parser.
+
+```python
+from cipo import fetch_mpc_data
+
+text = fetch_mpc_data("NEOCP", "Y28")
+print(text[:1000] if text else "No data")
+```
+
+### Live requests are slow
+
+- Keep `USE_CACHE=True` unless fresh data is required.
+- Avoid repeated calls from loops or notebooks.
+- Check the Selenium page-load and implicit-wait settings.
+
+## Project Structure
+
+```text
+cipo/
+├── src/cipo/
+│   ├── config.py       # Defaults and observatory settings
+│   ├── downloader.py   # MPC retrieval and Selenium cache
+│   ├── parser.py       # Ephemeris text parsing
+│   ├── filter.py       # Visibility and date filtering
+│   ├── graphics.py     # Altitude and ephemeris plots
+│   ├── visibility.py   # Lunar and observing-window calculations
+│   └── main.py         # High-level public workflows
+├── notebooks/          # Reproducible examples
+├── pyproject.toml      # Package metadata and dependencies
+└── FUNCTION_INDEX.md   # Alphabetical API index
+```
+
+## Contributing
+
+Contributions are welcome. For code changes:
+
+1. Keep I/O separate from parsing and visibility calculations.
+2. Preserve UTC and east-positive longitude assumptions.
+3. Add clear type hints and public API docstrings.
+4. Use fixture-backed tests for MPC parsing and date boundaries.
+5. Update [FUNCTION_INDEX.md](FUNCTION_INDEX.md) when public functions change.
+6. Validate notebooks as JSON and rerun representative cells.
+
+## References
+
+- [Minor Planet Center](https://minorplanetcenter.net/)
+- [MPC Observatory Codes](https://minorplanetcenter.net/iau/lists/ObsCodes.html)
+- [Skyfield](https://rhodesmill.org/skyfield/)
+- [Astropy](https://www.astropy.org/)
+- [JPL Horizons](https://ssd.jpl.nasa.gov/horizons/)
+
+## Authors
+
+- **Lucas Correa de Souza** — <lucascorreasouza@id.uff.br>
+- **Mario De Pra** — <depra@on.br>
+
+## Citation
+
+If CIPO contributes to your research, please cite:
+
+```text
+Correa de Souza, L., & De Pra, M. (2026).
+CIPO: Confirming Interplanetary Object Observatory.
+https://github.com/LucasFloyd314/cipo
+```
+
+---
+
+**Version:** 0.1.1
